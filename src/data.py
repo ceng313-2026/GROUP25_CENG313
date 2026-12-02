@@ -4,6 +4,7 @@
 * target encoding (model_a -> 0, model_b -> 1) and A/B swapping
 * language-agnostic handcrafted features for a (prompt, response_a, response_b) triple
 * hashed character n-gram counts (input of the TF-IDF model)
+* token-budgeted transformer inputs (prompt + both answers)
 """
 
 from __future__ import annotations
@@ -270,3 +271,79 @@ def hashed_char_counts(
     t = texts.str.slice(0, max_chars).tolist()
     parts = Parallel(n_jobs=n_jobs)(delayed(hv.transform)(t[i : i + chunk]) for i in range(0, len(t), chunk))
     return sp.vstack(parts).tocsr()
+
+
+# ----------------------------------------------------------------------------
+# Transformer inputs (Assignment 2)
+# ----------------------------------------------------------------------------
+
+def _head_tail(ids: List[int], budget: int, head_share: float = 0.7) -> List[int]:
+    """Keep the beginning and the end of a long token sequence (the middle is dropped)."""
+    if len(ids) <= budget:
+        return ids
+    if budget <= 0:
+        return []
+    head = int(budget * head_share)
+    tail = budget - head
+    return ids[:head] + (ids[-tail:] if tail > 0 else [])
+
+
+def _split_budget(lengths: List[int], total: int, caps: List[int]) -> List[int]:
+    """Share ``total`` tokens between texts: short texts keep everything, the rest is split evenly."""
+    alloc = [0] * len(lengths)
+    left = total
+    todo = list(range(len(lengths)))
+    while todo and left > 0:
+        share = left // len(todo)
+        done = [i for i in todo if min(lengths[i], caps[i]) <= share]
+        if not done:
+            for i in todo:
+                alloc[i] = min(share, caps[i])
+            break
+        for i in done:
+            alloc[i] = min(lengths[i], caps[i])
+            left -= alloc[i]
+        todo = [i for i in todo if i not in done]
+    return alloc
+
+
+def _special_wrap(tokenizer) -> Tuple[List[int], List[int]]:
+    """Special tokens the tokenizer puts before / after a text (e.g. [CLS] ... [SEP])."""
+    plain = tokenizer.encode("a", add_special_tokens=False)
+    full = tokenizer.encode("a", add_special_tokens=True)
+    for i in range(len(full) - len(plain) + 1):
+        if full[i : i + len(plain)] == plain:
+            return full[:i], full[i + len(plain):]
+    return [], []
+
+
+def encode_pair(
+    tokenizer,
+    prompt: str,
+    response_a: str,
+    response_b: str,
+    max_length: int = 1024,
+    prompt_max: int = 256,
+) -> List[int]:
+    """Token ids of ``<prompt> ... <response_a> ... <response_b> ...`` within ``max_length``.
+
+    The prompt gets at most ``prompt_max`` tokens; unused budget goes to the two answers,
+    which are truncated symmetrically (head + tail) so that neither side is favoured.
+    """
+    parts = [tokenizer.encode(t, add_special_tokens=False) for t in (prompt, response_a, response_b)]
+    labels = [tokenizer.encode(t, add_special_tokens=False)
+              for t in ("<prompt>: ", "\n\n<response_a>: ", "\n\n<response_b>: ")]
+    pre, post = _special_wrap(tokenizer)
+    budget = max_length - len(pre) - len(post) - sum(len(l) for l in labels)
+    alloc = _split_budget([len(p) for p in parts], budget, [prompt_max, budget, budget])
+    ids: List[int] = []
+    for lab, part, n in zip(labels, parts, alloc):
+        ids += lab + _head_tail(part, n)
+    return pre + ids + post
+
+
+def encode_pairs(tokenizer, df: pd.DataFrame, swap: bool = False, **kwargs) -> List[List[int]]:
+    """``encode_pair`` for every row; ``swap=True`` exchanges A and B (augmentation / TTA)."""
+    a, b = ("response_b", "response_a") if swap else ("response_a", "response_b")
+    return [encode_pair(tokenizer, p, x, y, **kwargs)
+            for p, x, y in zip(df["prompt"], df[a], df[b])]
