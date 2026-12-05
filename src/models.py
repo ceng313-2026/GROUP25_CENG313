@@ -1,4 +1,4 @@
-"""Baseline models and their training / evaluation.
+"""Models (baselines + fine-tuned transformer) and their training / evaluation.
 
 Every model follows a tiny common interface:
 
@@ -22,7 +22,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .data import HandcraftedFeatureExtractor, hashed_char_counts
+from .data import HandcraftedFeatureExtractor, encode_pairs, hashed_char_counts
 
 
 class BaseModel:
@@ -182,6 +182,190 @@ class TfidfDiffBaseline(BaseModel):
 
     def predict_proba(self, df):
         return self.clf_.predict_proba(self._matrix(df))[:, 1]
+
+
+# ----------------------------------------------------------------------------
+# Fine-tuned transformer (Assignment 2)
+# ----------------------------------------------------------------------------
+
+class TransformerClassifier(BaseModel):
+    """Cross-encoder: ``[prompt, response_a, response_b]`` -> P(model_b wins).
+
+    * any Hugging Face model with a sequence-classification head (mDeBERTa, Qwen, ...)
+    * optional LoRA adapters (``lora_r > 0``) so that ~1-2B parameter LLMs fit on a 12 GB GPU
+    * A/B swap augmentation: every training battle is also used with A and B exchanged
+      (and the label flipped) -> the model cannot learn a position bias
+    * test-time augmentation: ``p = (p(A,B) + 1 - p(B,A)) / 2``
+
+    torch / transformers / peft are imported lazily, so the baselines work without them.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "microsoft/mdeberta-v3-base",
+        max_length: int = 1024,
+        prompt_max: int = 256,
+        lr: float = 2e-5,
+        epochs: float = 1.0,
+        batch_size: int = 4,
+        grad_accum: int = 4,
+        warmup: float = 0.05,
+        weight_decay: float = 0.01,
+        lora_r: int = 0,
+        lora_alpha: int = 32,
+        lora_dropout: float = 0.05,
+        swap_aug: bool = True,
+        tta: bool = True,
+        grad_checkpointing: bool = False,
+        eval_batch_size: int = 16,
+        seed: int = 42,
+        verbose: bool = True,
+        name: Optional[str] = None,
+    ):
+        self.model_name = model_name
+        self.max_length, self.prompt_max = max_length, prompt_max
+        self.lr, self.epochs, self.batch_size, self.grad_accum = lr, epochs, batch_size, grad_accum
+        self.warmup, self.weight_decay = warmup, weight_decay
+        self.lora_r, self.lora_alpha, self.lora_dropout = lora_r, lora_alpha, lora_dropout
+        self.swap_aug, self.tta, self.grad_checkpointing = swap_aug, tta, grad_checkpointing
+        self.eval_batch_size, self.seed, self.verbose = eval_batch_size, seed, verbose
+        self.name = name or model_name.split("/")[-1] + (" + LoRA" if lora_r else "")
+        self.history_: List[Dict] = []
+
+    # -- helpers ------------------------------------------------------------
+    def _device(self):
+        import torch
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _build(self, path: Optional[str] = None):
+        """Create the model (``path=None``) or load a saved one (``save()`` output)."""
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        self.tokenizer_ = AutoTokenizer.from_pretrained(path or self.model_name)
+        if self.tokenizer_.pad_token is None:
+            self.tokenizer_.pad_token = self.tokenizer_.eos_token
+        dtype = torch.bfloat16 if self.lora_r else torch.float32
+        # LoRA: the base weights always come from model_name, the adapter from path
+        base = self.model_name if self.lora_r else (path or self.model_name)
+        # use_kernels=False: no optional hub kernels (they need triton, which is missing on Windows)
+        model = AutoModelForSequenceClassification.from_pretrained(base, num_labels=2, dtype=dtype,
+                                                                   use_kernels=False)
+        model.config.pad_token_id = self.tokenizer_.pad_token_id
+        if self.lora_r:
+            from peft import LoraConfig, PeftModel, get_peft_model
+            if path:
+                model = PeftModel.from_pretrained(model, path)
+            else:
+                cfg = LoraConfig(task_type="SEQ_CLS", r=self.lora_r, lora_alpha=self.lora_alpha,
+                                 lora_dropout=self.lora_dropout,
+                                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                                                 "gate_proj", "up_proj", "down_proj"])
+                model = get_peft_model(model, cfg)
+        if self.grad_checkpointing:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if self.lora_r:
+                model.enable_input_require_grads()
+        self.model_ = model.to(self._device())
+
+    def _batches(self, ids: List[List[int]], order: np.ndarray, bs: int):
+        """Yield (row indices, input_ids, attention_mask), right-padded to the batch maximum.
+
+        Encoders classify from the first token ([CLS]); decoder-only LLMs from the last non-pad token.
+        """
+        import torch
+        pad = self.tokenizer_.pad_token_id
+        for i in range(0, len(order), bs):
+            idx = order[i : i + bs]
+            L = max(len(ids[j]) for j in idx)
+            x = torch.full((len(idx), L), pad, dtype=torch.long)
+            m = torch.zeros((len(idx), L), dtype=torch.long)
+            for r, j in enumerate(idx):
+                x[r, : len(ids[j])] = torch.tensor(ids[j])
+                m[r, : len(ids[j])] = 1
+            yield idx, x, m
+
+    def _encode(self, df: pd.DataFrame, swap: bool = False) -> List[List[int]]:
+        return encode_pairs(self.tokenizer_, df, swap=swap,
+                            max_length=self.max_length, prompt_max=self.prompt_max)
+
+    # -- training -----------------------------------------------------------
+    def fit(self, df: pd.DataFrame, y: np.ndarray, valid: Optional[tuple] = None, eval_every: int = 0):
+        """Train. ``valid=(valid_df, y_valid)`` + ``eval_every`` (optimizer steps) logs validation accuracy."""
+        import torch
+        from transformers import get_cosine_schedule_with_warmup
+
+        torch.manual_seed(self.seed)
+        rng = np.random.default_rng(self.seed)
+        self._build()
+        ids = self._encode(df)
+        labels = np.asarray(y, dtype=np.int64)
+        if self.swap_aug:
+            ids = ids + self._encode(df, swap=True)
+            labels = np.concatenate([labels, 1 - labels])
+        n_steps = max(1, int(len(ids) * self.epochs) // (self.batch_size * self.grad_accum))
+        n_batches = n_steps * self.grad_accum
+        order = np.concatenate([rng.permutation(len(ids))
+                                for _ in range(int(np.ceil(self.epochs)))])[: n_batches * self.batch_size]
+        params = [p for p in self.model_.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(params, lr=self.lr, weight_decay=self.weight_decay)
+        sched = get_cosine_schedule_with_warmup(opt, int(self.warmup * n_steps), n_steps)
+        dev = self._device()
+        use_amp = dev.type == "cuda" and not self.lora_r   # the LoRA model is already in bf16
+        self.model_.train()
+        t0, step, run_loss = time.time(), 0, []
+        for b, (idx, x, m) in enumerate(self._batches(ids, order, self.batch_size)):
+            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
+                out = self.model_(input_ids=x.to(dev), attention_mask=m.to(dev),
+                                  labels=torch.tensor(labels[idx]).to(dev))
+            (out.loss / self.grad_accum).backward()
+            run_loss.append(out.loss.item())
+            if (b + 1) % self.grad_accum:
+                continue
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+            sched.step()
+            opt.zero_grad(set_to_none=True)
+            step += 1
+            if self.verbose and (step % 50 == 0 or step == n_steps):
+                print(f"step {step}/{n_steps} loss={np.mean(run_loss[-200:]):.4f} "
+                      f"({time.time() - t0:.0f}s)", flush=True)
+            if valid is not None and eval_every and (step % eval_every == 0 or step == n_steps):
+                p = self.predict_proba(valid[0])
+                acc = float(accuracy_score(valid[1], (p >= 0.5).astype(int)))
+                self.history_.append({"step": step, "loss": float(np.mean(run_loss[-200:])), "valid_acc": acc})
+                if self.verbose:
+                    print(f"  valid acc @ step {step}: {acc:.4f}", flush=True)
+                self.model_.train()
+        return self
+
+    # -- inference ----------------------------------------------------------
+    def _proba(self, ids: List[List[int]]) -> np.ndarray:
+        import torch
+        dev = self._device()
+        self.model_.eval()
+        order = np.argsort([len(x) for x in ids])   # similar lengths together -> less padding
+        out = np.zeros(len(ids))
+        with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            for idx, x, m in self._batches(ids, order, self.eval_batch_size):
+                logits = self.model_(input_ids=x.to(dev), attention_mask=m.to(dev)).logits.float()
+                out[idx] = torch.softmax(logits, -1)[:, 1].cpu().numpy()
+        return out
+
+    def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
+        p = self._proba(self._encode(df))
+        if self.tta:
+            p = (p + 1.0 - self._proba(self._encode(df, swap=True))) / 2.0
+        return p
+
+    # -- persistence (the Kaggle notebook loads the trained weights offline) --
+    def save(self, path: str):
+        self.model_.save_pretrained(path)
+        self.tokenizer_.save_pretrained(path)
+
+    def load(self, path: str):
+        self._build(path)
+        return self
 
 
 # ----------------------------------------------------------------------------

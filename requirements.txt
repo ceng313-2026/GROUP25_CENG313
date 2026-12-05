@@ -6,3 +6,8 @@ scikit-learn
 lightgbm
 matplotlib
 seaborn
+torch
+transformers
+peft
+sentencepiece
+protobuf
