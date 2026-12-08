@@ -22,7 +22,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .data import HandcraftedFeatureExtractor, encode_pairs, hashed_char_counts
+from .data import HandcraftedFeatureExtractor, encode_pairs, hashed_char_counts, swap_ab
 
 
 class BaseModel:
@@ -372,6 +372,102 @@ class TransformerClassifier(BaseModel):
     def load(self, path: str):
         self._build(path)
         return self
+
+
+# ----------------------------------------------------------------------------
+# Stacking (Assignment 2)
+# ----------------------------------------------------------------------------
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=np.float64), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
+class StackingModel(BaseModel):
+    """Level-2 LightGBM: handcrafted features + probabilities of base models.
+
+    The base-model probabilities P(model_b wins) are given as columns of ``df`` (e.g. ``p_qwen``),
+    so the model fits the usual ``fit(df, y)`` / ``cross_validate`` interface. They must be
+    *out-of-sample* predictions (the transformer never saw these rows during training).
+
+    Why: the transformer understands the content but only sees the first/last tokens of long
+    answers; the handcrafted features see the full length and structure (verbosity / formatting bias).
+
+    ``swap_aug``: train also on the swapped battles (features of B<->A, p -> 1-p, label flipped)
+    and average both orders at prediction time, as for the other models.
+    ``precomputed``: optional pair ``(X, X_swapped)`` of handcrafted features indexed by ``id``.
+    """
+
+    def __init__(
+        self,
+        base_cols=("p_qwen",),
+        params: Optional[dict] = None,
+        swap_aug: bool = True,
+        random_state: int = 42,
+        precomputed: Optional[tuple] = None,
+        name: str = "Stacking (LightGBM)",
+    ):
+        self.base_cols = list(base_cols)
+        self.params = params or {}
+        self.swap_aug = swap_aug
+        self.random_state = random_state
+        self.precomputed = precomputed
+        self.extractor = HandcraftedFeatureExtractor()
+        self.name = name
+
+    def _build(self):
+        import lightgbm as lgb
+
+        default = dict(
+            n_estimators=400,
+            learning_rate=0.02,
+            num_leaves=15,
+            min_child_samples=50,
+            subsample=0.8,
+            subsample_freq=1,
+            colsample_bytree=0.8,
+            reg_lambda=1.0,
+            random_state=self.random_state,
+            verbose=-1,
+        )
+        default.update(self.params)
+        return lgb.LGBMClassifier(**default)
+
+    def _handcrafted(self, df: pd.DataFrame, swapped: bool) -> pd.DataFrame:
+        if self.precomputed is not None:
+            X = self.precomputed[int(swapped)]
+            ids = pd.Index(df["id"].astype(str))
+            if ids.isin(X.index).all():
+                return X.loc[ids].reset_index(drop=True)
+        d = swap_ab(df) if swapped else df
+        return self.extractor.transform(d).reset_index(drop=True)
+
+    def features(self, df: pd.DataFrame, swapped: bool = False) -> pd.DataFrame:
+        X = self._handcrafted(df, swapped)
+        for c in self.base_cols:
+            p = df[c].to_numpy(dtype=np.float64)
+            X[c] = _logit(1.0 - p if swapped else p)
+        return X
+
+    def fit(self, df: pd.DataFrame, y: np.ndarray):
+        X, y = self.features(df), np.asarray(y)
+        if self.swap_aug:
+            X = pd.concat([X, self.features(df, swapped=True)], ignore_index=True)
+            y = np.concatenate([y, 1 - y])
+        self.clf_ = self._build()
+        self.clf_.fit(X, y)
+        self.feature_names_ = list(X.columns)
+        return self
+
+    def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
+        p = self.clf_.predict_proba(self.features(df))[:, 1]
+        if self.swap_aug:
+            p = (p + 1.0 - self.clf_.predict_proba(self.features(df, swapped=True))[:, 1]) / 2.0
+        return p
+
+    def feature_importance(self) -> pd.Series:
+        imp = self.clf_.booster_.feature_importance(importance_type="gain")
+        return pd.Series(imp, index=self.feature_names_).sort_values(ascending=False)
 
 
 # ----------------------------------------------------------------------------
