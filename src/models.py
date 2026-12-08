@@ -277,7 +277,8 @@ class TransformerClassifier(BaseModel):
         pad = self.tokenizer_.pad_token_id
         for i in range(0, len(order), bs):
             idx = order[i : i + bs]
-            L = max(len(ids[j]) for j in idx)
+            # round up to a multiple of 64: fewer distinct shapes -> the CUDA cache can reuse its blocks
+            L = -(-max(len(ids[j]) for j in idx) // 64) * 64
             x = torch.full((len(idx), L), pad, dtype=torch.long)
             m = torch.zeros((len(idx), L), dtype=torch.long)
             for r, j in enumerate(idx):
@@ -344,12 +345,17 @@ class TransformerClassifier(BaseModel):
         import torch
         dev = self._device()
         self.model_.eval()
-        order = np.argsort([len(x) for x in ids])   # similar lengths together -> less padding
+        # similar lengths together -> less padding; longest first, otherwise every batch needs a bit
+        # more memory than the cached blocks, the cache grows past the 12 GB of VRAM and Windows
+        # silently falls back to (~10x slower) system memory
+        order = np.argsort([-len(x) for x in ids], kind="stable")
         out = np.zeros(len(ids))
         with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
             for idx, x, m in self._batches(ids, order, self.eval_batch_size):
                 logits = self.model_(input_ids=x.to(dev), attention_mask=m.to(dev)).logits.float()
                 out[idx] = torch.softmax(logits, -1)[:, 1].cpu().numpy()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
         return out
 
     def predict_proba(self, df: pd.DataFrame) -> np.ndarray:
