@@ -237,20 +237,35 @@ class TransformerClassifier(BaseModel):
         import torch
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    def _half_dtype(self):
+        """bf16 on Ampere+ GPUs (e.g. RTX 4080); fp16 on older ones (Kaggle T4 has no bf16)."""
+        import torch
+        if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+            return torch.bfloat16
+        return torch.float16
+
     def _build(self, path: Optional[str] = None):
         """Create the model (``path=None``) or load a saved one (``save()`` output)."""
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        self.tokenizer_ = AutoTokenizer.from_pretrained(path or self.model_name)
+        # LoRA does not change the tokenizer -> take it from the base model (works with any
+        # transformers version, e.g. the older one on Kaggle)
+        self.tokenizer_ = AutoTokenizer.from_pretrained(self.model_name if self.lora_r else (path or self.model_name))
         if self.tokenizer_.pad_token is None:
             self.tokenizer_.pad_token = self.tokenizer_.eos_token
-        dtype = torch.bfloat16 if self.lora_r else torch.float32
+        import transformers
+        from packaging.version import Version
+
+        dtype = self._half_dtype() if self.lora_r else torch.float32
         # LoRA: the base weights always come from model_name, the adapter from path
         base = self.model_name if self.lora_r else (path or self.model_name)
-        # use_kernels=False: no optional hub kernels (they need triton, which is missing on Windows)
-        model = AutoModelForSequenceClassification.from_pretrained(base, num_labels=2, dtype=dtype,
-                                                                   use_kernels=False)
+        if Version(transformers.__version__) >= Version("4.56"):
+            # use_kernels=False: no optional hub kernels (they need triton, which is missing on Windows)
+            kw = dict(dtype=dtype, use_kernels=False)
+        else:                                      # older transformers (e.g. on Kaggle)
+            kw = dict(torch_dtype=dtype)
+        model = AutoModelForSequenceClassification.from_pretrained(base, num_labels=2, **kw)
         model.config.pad_token_id = self.tokenizer_.pad_token_id
         if self.lora_r:
             from peft import LoraConfig, PeftModel, get_peft_model
@@ -312,11 +327,11 @@ class TransformerClassifier(BaseModel):
         opt = torch.optim.AdamW(params, lr=self.lr, weight_decay=self.weight_decay)
         sched = get_cosine_schedule_with_warmup(opt, int(self.warmup * n_steps), n_steps)
         dev = self._device()
-        use_amp = dev.type == "cuda" and not self.lora_r   # the LoRA model is already in bf16
+        use_amp = dev.type == "cuda" and not self.lora_r   # the LoRA model is already in half precision
         self.model_.train()
         t0, step, run_loss = time.time(), 0, []
         for b, (idx, x, m) in enumerate(self._batches(ids, order, self.batch_size)):
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=use_amp):
+            with torch.autocast(dev.type, dtype=self._half_dtype(), enabled=use_amp):
                 out = self.model_(input_ids=x.to(dev), attention_mask=m.to(dev),
                                   labels=torch.tensor(labels[idx]).to(dev))
             (out.loss / self.grad_accum).backward()
@@ -350,7 +365,7 @@ class TransformerClassifier(BaseModel):
         # silently falls back to (~10x slower) system memory
         order = np.argsort([-len(x) for x in ids], kind="stable")
         out = np.zeros(len(ids))
-        with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+        with torch.no_grad(), torch.autocast(dev.type, dtype=self._half_dtype(), enabled=dev.type == "cuda"):
             for idx, x, m in self._batches(ids, order, self.eval_batch_size):
                 logits = self.model_(input_ids=x.to(dev), attention_mask=m.to(dev)).logits.float()
                 out[idx] = torch.softmax(logits, -1)[:, 1].cpu().numpy()
